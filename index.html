@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Firebase Admin Mobile (Array Mode - Debug Ready)</title>
+<link rel="manifest" href="manifest.json">
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;margin:10px;background:#f6f8fb;color:#111}
+  h2{text-align:center}
+  input,select,button{padding:8px;margin:4px;font-size:14px;border-radius:6px;border:1px solid #ccc}
+  button{background:#1976d2;color:#fff;border:none}
+  button.red{background:#e53935}
+  .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  table{width:100%;border-collapse:collapse;margin-top:10px;background:#fff}
+  th,td{padding:8px;border-bottom:1px solid #eee;text-align:left;font-size:13px}
+  tr:hover{background:#f1f7ff}
+  #errorBox{background:#ffe8e6;color:#721c24;padding:8px;border-radius:6px;margin-top:8px;display:none}
+  #infoBox{background:#e8f4ff;color:#0c5460;padding:8px;border-radius:6px;margin-top:8px;display:none}
+</style>
+</head>
+<body>
+  <h2>Firebase Admin (Array mode)</h2>
+
+  <div class="row">
+    <input id="dbUrl" placeholder="Database URL (contoh: https://xxxx-default-rtdb.firebaseio.com)" style="flex:1">
+    <input id="dbSecret" placeholder="Database Secret (boleh kosong)" style="width:220px">
+    <button onclick="saveConfig()">Simpan</button>
+  </div>
+
+  <div id="infoBox"></div>
+  <div id="errorBox"></div>
+
+  <div class="row" style="margin-top:6px;">
+    <input id="search" placeholder="Cari device_id atau key" oninput="renderData()" style="flex:1">
+    <select id="filter" onchange="renderData()">
+      <option value="">Semua</option>
+      <option value="active">Aktif</option>
+      <option value="inactive">Tidak Aktif</option>
+    </select>
+    <button onclick="loadData()">Refresh</button>
+    <button onclick="openModal()">Tambah</button>
+    <button class="red" onclick="deleteFiltered()">Hapus Semua Hasil</button>
+  </div>
+
+  <table aria-live="polite">
+    <thead>
+      <tr><th>index</th><th>device_id</th><th>key</th><th>expirydate</th><th>Allowoffline</th><th>Aksi</th></tr>
+    </thead>
+    <tbody id="dataBody"></tbody>
+  </table>
+
+  <!-- Modal -->
+  <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);align-items:center;justify-content:center">
+    <div style="background:#fff;padding:14px;width:92%;max-width:420px;margin:auto;border-radius:8px">
+      <h3 id="modalTitle">Tambah / Edit</h3>
+      <input id="device_id" placeholder="device_id" style="width:100%"><br>
+      <input id="key" placeholder="key" style="width:100%"><br>
+      <input id="expirydate" placeholder="expirydate (dd-mm-yyyy atau yyyy-mm-dd)" style="width:100%"><br>
+      <label><input type="checkbox" id="Allowoffline"> Allowoffline</label><br><br>
+      <div style="display:flex;gap:8px;">
+        <button onclick="saveUser()">Simpan</button>
+        <button onclick="closeModal()" style="background:#777">Batal</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* ---------- Config & storage ---------- */
+let rawUrl = localStorage.getItem('fb_url') || '';
+let rawSecret = localStorage.getItem('fb_secret') || '';
+document.getElementById('dbUrl').value = rawUrl;
+document.getElementById('dbSecret').value = rawSecret;
+
+function saveConfig(){
+  rawUrl = document.getElementById('dbUrl').value.trim();
+  rawSecret = document.getElementById('dbSecret').value.trim();
+  localStorage.setItem('fb_url', rawUrl);
+  localStorage.setItem('fb_secret', rawSecret);
+  showInfo("Config tersimpan. Tekan Refresh untuk memuat data.");
+}
+
+/* ---------- Utilities ---------- */
+function showError(msg){ const el = document.getElementById('errorBox'); el.style.display='block'; el.textContent = msg; console.error(msg); }
+function hideError(){ const el = document.getElementById('errorBox'); el.style.display='none'; el.textContent=''; }
+function showInfo(msg){ const el = document.getElementById('infoBox'); el.style.display='block'; el.textContent = msg; setTimeout(()=>el.style.display='none',5000); }
+function normalizeBaseUrl(url){
+  if(!url) return '';
+  url = url.trim();
+  // make sure starts with http/https
+  if(!/^https?:\/\//i.test(url)){
+    url = 'https://' + url;
+  }
+  // remove trailing .json or trailing slash
+  url = url.replace(/\/?\.json$/i, '');
+  url = url.replace(/\/+$/,'');
+  return url;
+}
+function buildUrl(path = ''){ // path without leading slash, e.g. '' or '0'
+  const base = normalizeBaseUrl(document.getElementById('dbUrl').value || rawUrl);
+  if(!base) throw new Error("Database URL belum diisi.");
+  let secret = document.getElementById('dbSecret').value || rawSecret || '';
+  const suffix = path ? `/${path}.json` : `/.json`;
+  return secret ? `${base}${suffix}?auth=${encodeURIComponent(secret)}` : `${base}${suffix}`;
+}
+
+/* fetch with timeout and better errors */
+async function fetchJson(url, options){
+  const controller = new AbortController();
+  const id = setTimeout(()=>controller.abort(), 15000);
+  try{
+    const res = await fetch(url, Object.assign({}, options, {signal: controller.signal}));
+    clearTimeout(id);
+    if(!res.ok){
+      const text = await res.text().catch(()=>res.statusText);
+      throw new Error(`${res.status} ${res.statusText} — ${text}`);
+    }
+    // if empty body
+    const txt = await res.text();
+    try{ return txt ? JSON.parse(txt) : null; } catch(e){ throw new Error("Tidak dapat parse JSON: " + e.message); }
+  }catch(err){
+    clearTimeout(id);
+    throw err;
+  }
+}
+
+/* ---------- Data handling ---------- */
+let allData = []; // { nodeKey: '0', device_id, key, expirydate, Allowoffline }
+let editIndex = null;
+
+function parseExpiry(exp){
+  if(!exp) return null;
+  exp = String(exp).trim();
+  if(/^\d{4}-\d{2}-\d{2}$/.test(exp)){ // yyyy-mm-dd
+    const [y,m,d] = exp.split('-'); return new Date(y, parseInt(m)-1, parseInt(d), 23,59,59);
+  }
+  if(/^\d{2}-\d{2}-\d{4}$/.test(exp)){ // dd-mm-yyyy
+    const [d,m,y] = exp.split('-'); return new Date(y, parseInt(m)-1, parseInt(d), 23,59,59);
+  }
+  if(/^\d{2}\/\d{2}\/\d{4}$/.test(exp)){ // dd/mm/yyyy
+    const [d,m,y] = exp.split('/'); return new Date(y, parseInt(m)-1, parseInt(d), 23,59,59);
+  }
+  const d = new Date(exp);
+  return isNaN(d.getTime()) ? null : d;
+}
+function isActive(item){
+  try{
+    const ex = parseExpiry(item && item.expirydate);
+    if(!ex) return true; // no expiry => treat as active
+    const now = new Date(); now.setHours(0,0,0,0);
+    ex.setHours(23,59,59,999);
+    return ex >= now;
+  }catch(e){ return true; }
+}
+
+/* ---------- Load data ---------- */
+async function loadData(){
+  hideError();
+  try{
+    const u = normalizeBaseUrl(document.getElementById('dbUrl').value || rawUrl);
+    if(!u) return showError("Isi Database URL di atas lalu klik Simpan/Refresh.");
+    // attempt with auth if provided; otherwise try without auth
+    let url;
+    let secret = document.getElementById('dbSecret').value || rawSecret || '';
+    url = buildUrl(); // will include auth if secret exists
+    let data;
+    try{
+      data = await fetchJson(url);
+    }catch(e){
+      // if secret present and failed with 401/403, try without auth (in case rules allow read)
+      if(secret){
+        try{
+          data = await fetchJson(normalizeBaseUrl(u) + '/.json');
+        }catch(e2){
+          // throw original error (more informative)
+          throw e;
+        }
+      }else throw e;
+    }
+    allData = [];
+    if(!data){ // null => empty DB
+      allData = [];
+    } else if(Array.isArray(data)){
+      // Firebase sometimes returns array-like object; convert indices
+      data.forEach((v,i)=>{ if(v !== null) allData.push({ nodeKey: String(i), ...v }); });
+    } else {
+      for(const k of Object.keys(data)){
+        const v = data[k];
+        // skip null placeholder nodes
+        if(v === null) continue;
+        allData.push({ nodeKey: String(k), ...v });
+      }
+    }
+    renderData();
+    showInfo(`Data dimuat (${allData.length} entri).`);
+  }catch(err){
+    showError("Load error: " + (err && err.message ? err.message : String(err)));
+  }
+}
+
+/* ---------- Render ---------- */
+function renderData(){
+  const tbody = document.getElementById('dataBody');
+  tbody.innerHTML = '';
+  const search = (document.getElementById('search').value || '').toLowerCase();
+  const filter = document.getElementById('filter').value;
+  const filtered = allData.filter(item=>{
+    if(!item) return false;
+    const active = isActive(item);
+    if(search){
+      const s = search;
+      if( !(String(item.device_id||'').toLowerCase().includes(s) || String(item.key||'').toLowerCase().includes(s)) ) return false;
+    }
+    if(filter === 'active' && !active) return false;
+    if(filter === 'inactive' && active) return false;
+    return true;
+  });
+  if(filtered.length === 0){
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="6" style="text-align:center;color:#666">Tidak ada data</td>`;
+    tbody.appendChild(tr);
+    return;
+  }
+  filtered.forEach(item=>{
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${item.nodeKey}</td>
+                    <td>${escapeHtml(item.device_id||'')}</td>
+                    <td>${escapeHtml(item.key||'')}</td>
+                    <td>${escapeHtml(item.expirydate||'')}</td>
+                    <td>${item.Allowoffline ? 'true' : 'false'}</td>
+                    <td>
+                      <button onclick="editUser('${item.nodeKey}')">Edit</button>
+                      <button class="red" onclick="delUser('${item.nodeKey}')">Hapus</button>
+                    </td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+/* simple escape to avoid tiny injection */
+function escapeHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+/* ---------- Modal / Save ---------- */
+function openModal(){
+  editIndex = null;
+  document.getElementById('modalTitle').innerText = 'Tambah User';
+  document.getElementById('device_id').value = '';
+  document.getElementById('key').value = '';
+  document.getElementById('expirydate').value = '';
+  document.getElementById('Allowoffline').checked = false;
+  document.getElementById('modal').style.display = 'flex';
+}
+function closeModal(){ document.getElementById('modal').style.display = 'none'; }
+
+async function saveUser(){
+  hideError();
+  const obj = {
+    device_id: (document.getElementById('device_id').value || '').trim(),
+    key: (document.getElementById('key').value || '').trim(),
+    expirydate: (document.getElementById('expirydate').value || '').trim(),
+    Allowoffline: !!document.getElementById('Allowoffline').checked
+  };
+  if(!obj.device_id || !obj.key || !obj.expirydate) return showError("Lengkapi device_id, key, expirydate.");
+  try{
+    if(editIndex !== null){
+      const url = buildUrl(editIndex);
+      await fetchJson(url, { method: 'PUT', body: JSON.stringify(obj), headers:{'Content-Type':'application/json'} });
+      showInfo("Update berhasil.");
+    } else {
+      // compute max numeric key (robust)
+      const numericKeys = allData.map(d=>parseInt(d.nodeKey)).filter(n=>Number.isFinite(n));
+      const max = numericKeys.length ? Math.max(...numericKeys) : -1;
+      const newIndex = String(max + 1);
+      const url = buildUrl(newIndex);
+      await fetchJson(url, { method: 'PUT', body: JSON.stringify(obj), headers:{'Content-Type':'application/json'} });
+      showInfo("Tambah berhasil.");
+    }
+    closeModal();
+    await loadData();
+  }catch(err){ showError("Save error: " + err.message); }
+}
+
+/* ---------- Edit / Delete ---------- */
+function editUser(index){
+  const it = allData.find(d => String(d.nodeKey) === String(index));
+  if(!it) return showError("Item tidak ditemukan.");
+  editIndex = String(index);
+  document.getElementById('modalTitle').innerText = 'Edit User';
+  document.getElementById('device_id').value = it.device_id || '';
+  document.getElementById('key').value = it.key || '';
+  document.getElementById('expirydate').value = it.expirydate || '';
+  document.getElementById('Allowoffline').checked = !!it.Allowoffline;
+  document.getElementById('modal').style.display = 'flex';
+}
+
+async function delUser(index){
+  if(!confirm("Hapus item index " + index + " ?")) return;
+  try{
+    await fetchJson(buildUrl(index), { method: 'DELETE' });
+    showInfo("Hapus berhasil.");
+    await loadData();
+  }catch(err){ showError("Delete error: " + err.message); }
+}
+
+/* ---------- Delete filtered ---------- */
+async function deleteFiltered(){
+  hideError();
+  const search = (document.getElementById('search').value || '').toLowerCase();
+  const filter = document.getElementById('filter').value;
+  const filtered = allData.filter(item=>{
+    const active = isActive(item);
+    if(search && !(String(item.device_id||'').toLowerCase().includes(search) || String(item.key||'').toLowerCase().includes(search))) return false;
+    if(filter === 'active' && !active) return false;
+    if(filter === 'inactive' && active) return false;
+    return true;
+  });
+  if(filtered.length === 0) return showError("Tidak ada data yang cocok.");
+  if(!confirm(`Hapus ${filtered.length} item yang tampil?`)) return;
+  try{
+    await Promise.all(filtered.map(i => fetchJson(buildUrl(i.nodeKey), { method:'DELETE' })));
+    showInfo(`${filtered.length} item dihapus.`);
+    await loadData();
+  }catch(err){ showError("Mass delete error: " + err.message); }
+}
+
+/* ---------- Auto-register SW (PWA) ---------- */
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js').catch(()=>{/* ignore */});
+}
+</script>
+</body>
+</html>
